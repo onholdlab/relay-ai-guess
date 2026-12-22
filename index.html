@@ -261,8 +261,10 @@ textarea{font:inherit;color:var(--ink);background:var(--chip);border:0;padding:8
 (function(){
 if(window.claude)return;window.__supa=true;
 const URL='https://zfghylavaxulytlbbxqi.supabase.co',KEY='sb_publishable_13fkPXai231g3G0JU4mWhA_G_hctIxL';
-let dev=null;try{dev=localStorage.getItem('ohl-device')}catch(e){}
-if(!dev||dev.length<8){dev=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():'d'+Date.now().toString(36)+Math.random().toString(36).slice(2,12);try{localStorage.setItem('ohl-device',dev)}catch(e){}}
+// 接力只憑這組代碼認人,不能公開。舊的 ohl-device 如果上過十字路口排行榜(會公開)就換新的,沒上過就沿用,畫到一半的棒不會掉
+let dev=null;try{const g=k=>localStorage.getItem(k),o=g('ohl-device'),c=g('cr-device');dev=g('relay-device');if(!dev&&o&&o!==c&&(c||!(g('scramble-best')||g('bump-best'))))dev=o}catch(e){}
+if(!dev||dev.length<8)dev=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():'d'+Date.now().toString(36)+Math.random().toString(36).slice(2,12);
+try{localStorage.setItem('relay-device',dev)}catch(e){}
 const tok=()=>{try{return localStorage.getItem('relay-host')||null}catch(e){return null}};
 async function rpc(fn,a){const r=await fetch(URL+'/rest/v1/rpc/'+fn,{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify(a||{})});if(!r.ok){let m='';try{m=(await r.json()).message}catch(e){}throw new Error(m||'http_'+r.status)}const t=await r.text();return t?JSON.parse(t):null}
 let S=null,first=null,ver=null,SC=null;const nudged={};
