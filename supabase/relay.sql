@@ -30,12 +30,20 @@ alter table public.relay_slots add constraint relay_slots_px_check check (px is 
 
 create table if not exists public.relay_secret (
   scroll    int primary key default 1,
-  ai_slot   int not null check (ai_slot between 2 and 7)
+  ai_slot   int not null check (ai_slot between 2 and 8)
 );
 alter table public.relay_secret add column if not exists scroll int not null default 1;
 alter table public.relay_secret add column if not exists ops jsonb;
 alter table public.relay_secret add column if not exists model text;
 alter table public.relay_secret add column if not exists locked_at timestamptz;
+-- 8號的時間表:take_at 之前這一棒看起來是「可領」,之後是「畫畫中」,publish_at 之後才把畫好的 pending_px 放上去
+alter table public.relay_secret drop constraint if exists relay_secret_ai_slot_check;
+alter table public.relay_secret add constraint relay_secret_ai_slot_check check (ai_slot between 2 and 8);
+alter table public.relay_secret add column if not exists take_at timestamptz;
+alter table public.relay_secret add column if not exists publish_at timestamptz;
+alter table public.relay_secret add column if not exists pending_px text;
+alter table public.relay_secret drop constraint if exists relay_secret_pending_check;
+alter table public.relay_secret add constraint relay_secret_pending_check check (pending_px is null or (char_length(pending_px) = 3072 and pending_px ~ '^[0-9a-f]+$'));
 
 create table if not exists public.relay_votes (
   scroll  int not null default 1,
@@ -88,16 +96,22 @@ insert into public.relay_slots (scroll, n) select 1, g from generate_series(1, 8
 update public.relay_scrolls s set done_at = (select max(done_at) from public.relay_slots where scroll = s.id)
  where done_at is null and (select count(*) from public.relay_slots where scroll = s.id and px is not null) = 8;
 create index if not exists relay_notes_scroll on public.relay_notes (scroll, at);
--- 第1卷如果还没设AI那一棒,从还没人领的第2到7棒里随机挑一棒
+-- 第1卷如果还没设AI那一棒,从还没人领的第2到8棒里随机挑一棒
 do $$ declare k int; begin
   if not exists (select 1 from public.relay_secret where scroll = 1) then
-    select n into k from public.relay_slots where scroll = 1 and n between 2 and 7 and device is null and px is null order by random() limit 1;
+    select n into k from public.relay_slots where scroll = 1 and n between 2 and 8 and device is null and px is null order by random() limit 1;
     if k is not null then
       update public.relay_slots set device = 'ORG', claimed_at = now(), last_at = now() where scroll = 1 and n = k;
       insert into public.relay_secret (scroll, ai_slot) values (1, k);
     end if;
   end if;
 end $$;
+
+-- 升級當下已經輪到8號的卷:畫面上本來就是「畫畫中」,所以從現在開始算作畫時間
+update public.relay_secret z set take_at = now(), publish_at = now() + interval '20 minutes' + random() * interval '70 minutes'
+ where take_at is null
+   and exists (select 1 from public.relay_slots a where a.scroll = z.scroll and a.n = z.ai_slot and a.px is null)
+   and exists (select 1 from public.relay_slots p where p.scroll = z.scroll and p.n = z.ai_slot - 1 and p.px is not null);
 
 alter table public.relay_scrolls enable row level security;
 alter table public.relay_slots   enable row level security;
@@ -128,13 +142,43 @@ language sql stable security definer set search_path = public, extensions as $$
     select 1 from relay_host where token_hash = encode(digest(p_token, 'sha256'), 'hex'));
 $$;
 
+-- 8號畫一棒要多久:在這個區間裡隨機(要調整只改這裡)
+create or replace function public.relay_ai_draw_time() returns interval
+language sql volatile set search_path = public as $$
+  select interval '20 minutes' + random() * interval '70 minutes';
+$$;
+
+-- 8號的時間表。每次有人讀取狀態時順便推進,不需要排程:
+-- 上一棒畫完 → 隨機決定幾點「領棒」(10分鐘到6小時後,有人想領就提早) → 再過一段作畫時間 → 放上已經畫好的圖
+create or replace function public.relay_ai_tick() returns void
+language plpgsql security definer set search_path = public as $$
+declare s record;
+begin
+  for s in select x.scroll, x.ai_slot, x.take_at, x.publish_at, x.pending_px from relay_secret x
+    join relay_slots a on a.scroll = x.scroll and a.n = x.ai_slot and a.px is null
+    join relay_slots p on p.scroll = x.scroll and p.n = x.ai_slot - 1 and p.px is not null
+    where x.take_at is null or (x.publish_at <= now() and x.pending_px is not null)
+  loop
+    if s.take_at is null then
+      update relay_secret set take_at = t.at, publish_at = t.at + relay_ai_draw_time()
+        from (select now() + interval '10 minutes' + random() * interval '350 minutes' as at) t
+       where scroll = s.scroll and take_at is null;
+    else
+      update relay_slots set px = s.pending_px, done_at = now(), last_at = now()
+       where scroll = s.scroll and n = s.ai_slot and px is null;
+      if found then perform relay_after_px(s.scroll); end if;
+    end if;
+  end loop;
+end $$;
+
 -- 这台装置在这一卷现在能领哪一棒(0 = 没有)。上一棒画完才能领;一卷只能画一棒;24小时没落笔的棒可被接手
 create or replace function public.relay_takeable(p_scroll int, p_device text) returns int
 language sql stable security definer set search_path = public as $$
   select case when exists (select 1 from relay_slots where scroll = p_scroll and device = p_device and px is not null) then 0
   else coalesce((select x.n from relay_slots x where x.scroll = p_scroll and x.px is null
     and (x.n = 1 or exists (select 1 from relay_slots p where p.scroll = p_scroll and p.n = x.n - 1 and p.px is not null))
-    and (x.device is null or (x.device <> 'ORG' and x.last_at < now() - interval '24 hours'))
+    and (x.device is null or (x.device <> 'ORG' and x.last_at < now() - interval '24 hours')
+      or (x.device = 'ORG' and not exists (select 1 from relay_secret z where z.scroll = p_scroll and z.take_at <= now())))
     order by x.n limit 1), 0) end;
 $$;
 
@@ -150,6 +194,7 @@ create or replace function public.relay_state(p_device text, p_token text defaul
 language plpgsql volatile security definer set search_path = public as $$
 declare sc int; v text; my record; host boolean := relay_is_host(p_token);
 begin
+  perform relay_ai_tick();
   -- 8棒画完24小时后自动揭晓
   update relay_scrolls s set revealed = true, ai_slot = (select ai_slot from relay_secret where scroll = s.id)
    where not revealed and done_at < now() - interval '24 hours' and exists (select 1 from relay_secret where scroll = s.id);
@@ -166,6 +211,7 @@ begin
     (select concat_ws(',', count(*), count(px), max(claimed_at), max(done_at), count(device)) from relay_slots),
     (select concat_ws(',', count(*), max(at), max(post_at)) from relay_votes),
     (select concat_ws(',', count(*), max(at)) from relay_notes),
+    (select count(*) from relay_secret where take_at <= now()),
     (select string_agg(id || ':' || revealed, ',' order by id) from relay_scrolls)));
   if p_v = v then return jsonb_build_object('same', true, 'v', v); end if;
 
@@ -181,7 +227,8 @@ begin
     'slots', (select coalesce(jsonb_agg(jsonb_build_object(
         'n', x.n, 'px', coalesce(x.px, ''), 'mine', x.device is not distinct from p_device,
         'busy', x.px is null and x.device is not null and (
-          (x.device = 'ORG' and (x.n = 1 or exists (select 1 from relay_slots p where p.scroll = sc and p.n = x.n - 1 and p.px is not null)))
+          (x.device = 'ORG' and exists (select 1 from relay_secret z where z.scroll = sc and z.take_at <= now())
+            and exists (select 1 from relay_slots p where p.scroll = sc and p.n = x.n - 1 and p.px is not null))
           or (x.device <> 'ORG' and x.last_at > now() - interval '24 hours')),
         'mineAt', case when x.device = p_device then (extract(epoch from x.claimed_at) * 1000)::bigint end
       ) order by x.n), '[]'::jsonb) from relay_slots x where x.scroll = sc),
@@ -197,7 +244,7 @@ begin
 end $$;
 
 -- ===== 玩家 =====
--- 开下一卷:只有在所有进行中的卷都没有你能领的棒时才能开;同时最多3卷没画完。AI 那一棒随机放在第2到7棒
+-- 开下一卷:只有在所有进行中的卷都没有你能领的棒时才能开;同时最多3卷没画完。AI 那一棒随机放在第2到8棒
 create or replace function public.relay_open(p_device text) returns int
 language plpgsql security definer set search_path = public as $$
 declare nid int; k int;
@@ -208,7 +255,7 @@ begin
   if exists (select 1 from relay_scrolls where done_at is null and relay_takeable(id, p_device) > 0) then raise exception 'not_full'; end if;
   if (select count(*) from relay_scrolls where done_at is null) >= 3 then raise exception 'too_many'; end if;
   select coalesce(max(id), 0) + 1 into nid from relay_scrolls;
-  k := 2 + floor(random() * 6)::int;
+  k := 2 + floor(random() * 7)::int;
   insert into relay_scrolls (id, opened_by) values (nid, p_device);
   insert into relay_slots (scroll, n) select nid, g from generate_series(1, 8) g;
   update relay_slots set device = 'ORG', claimed_at = now(), last_at = now() where scroll = nid and n = k;
@@ -232,6 +279,11 @@ begin
       and not (scroll = p_scroll and n = p_n)) then raise exception 'has_claim'; end if;
     if exists (select 1 from relay_slots where scroll = p_scroll and n = p_n and device = p_device and px is null) then return true; end if;
     if relay_takeable(p_scroll, p_device) <> p_n then raise exception 'taken'; end if;
+    -- 想領的剛好是8號那棒:8號馬上領走。回傳 false(不能用 raise,那會連時間一起還原),網頁顯示「剛剛有人領走這一棒」
+    if exists (select 1 from relay_slots where scroll = p_scroll and n = p_n and device = 'ORG') then
+      update relay_secret set take_at = now(), publish_at = now() + relay_ai_draw_time() where scroll = p_scroll;
+      return false;
+    end if;
   end if;
   update relay_slots set device = p_device, claimed_at = now(), last_at = now() where scroll = p_scroll and n = p_n;
   return true;
@@ -305,7 +357,7 @@ create or replace function public.relay_reserve(p_token text, p_scroll int, p_n 
 language plpgsql security definer set search_path = public as $$
 begin
   if not relay_is_host(p_token) then raise exception 'not_host'; end if;
-  if p_n not between 2 and 7 or exists (select 1 from relay_secret where scroll = p_scroll) then raise exception 'bad_input'; end if;
+  if p_n not between 2 and 8 or exists (select 1 from relay_secret where scroll = p_scroll) then raise exception 'bad_input'; end if;
   update relay_slots set device = 'ORG', claimed_at = now(), last_at = now() where scroll = p_scroll and n = p_n and device is null and px is null;
   if not found then raise exception 'taken'; end if;
   insert into relay_secret (scroll, ai_slot) values (p_scroll, p_n);
@@ -372,13 +424,13 @@ begin
   delete from relay_scrolls where true;
   insert into relay_scrolls (id) values (1);
   insert into relay_slots (scroll, n) select 1, g from generate_series(1, 8) g;
-  k := 2 + floor(random() * 6)::int;
+  k := 2 + floor(random() * 7)::int;
   update relay_slots set device = 'ORG', claimed_at = now(), last_at = now() where scroll = 1 and n = k;
   insert into relay_secret (scroll, ai_slot) values (1, k);
   return true;
 end $$;
 
-revoke all on function public.relay_is_host(text), public.relay_takeable(int, text), public.relay_after_px(int) from public, anon, authenticated;
+revoke all on function public.relay_is_host(text), public.relay_takeable(int, text), public.relay_after_px(int), public.relay_ai_tick(), public.relay_ai_draw_time() from public, anon, authenticated;
 grant execute on function
   public.relay_state(text, text, int, text), public.relay_open(text), public.relay_claim(text, int, int, text), public.relay_beat(text, int, int),
   public.relay_submit(text, int, int, text), public.relay_vote(text, int, jsonb, int, int, int), public.relay_post(text, int, int, int),
