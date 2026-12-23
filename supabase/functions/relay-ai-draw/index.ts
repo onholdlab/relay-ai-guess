@@ -83,7 +83,7 @@
   }
   function tailOf(px) { var t = []; for (var y = 0; y < H; y++) t.push(px.slice(y * W + W - 6, y * W + W)); return t; }
   var api = { clean: clean, render: render, prompt: prompt, tailOf: tailOf, W: W, H: H, MAX: MAX };
-  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Strokes = api;
+  root.Strokes = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
 // ----
