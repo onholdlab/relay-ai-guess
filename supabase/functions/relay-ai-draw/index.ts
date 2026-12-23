@@ -1,5 +1,5 @@
-// 8號畫一棒:讀上一棒最右邊6格,請 Claude 用筆畫畫完這一棒,存進 AI 那棒。
-// 需要的 secret:ANTHROPIC_API_KEY。SUPABASE_URL、SUPABASE_SERVICE_ROLE_KEY 由 Supabase 自動提供。
+// 8號畫一棒:讀上一棒最右邊6格,請 AI 用筆畫畫完這一棒。畫好先收在 relay_secret.pending_px,時間到才由 relay_ai_tick 放上去。
+// 需要的 secret(擇一):ANTHROPIC_API_KEY 或 GEMINI_API_KEY;兩個都有時用 Claude。模型可用 RELAY_AI_MODEL 改。SUPABASE_URL、SUPABASE_SERVICE_ROLE_KEY 由 Supabase 自動提供。
 // ---- 筆畫執行與給 8號的指令(與 js/strokes.js 相同) ----
 /* 8號的筆畫:AI 輸出繪圖動作,用跟真人一樣的工具執行。瀏覽器與 Supabase Edge Function 共用。
    stroke 格式:
@@ -83,7 +83,7 @@
   }
   function tailOf(px) { var t = []; for (var y = 0; y < H; y++) t.push(px.slice(y * W + W - 6, y * W + W)); return t; }
   var api = { clean: clean, render: render, prompt: prompt, tailOf: tailOf, W: W, H: H, MAX: MAX };
-  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Strokes = api;
+  root.Strokes = api; if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
 // ----
@@ -92,8 +92,20 @@ const URL_ = Deno.env.get("SUPABASE_URL")!;
 // 新版專案用 sb_secret_ 金鑰,舊版用 service_role JWT;兩種都支援
 const SRK = Deno.env.get("SUPABASE_SECRET_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
 const AUTH: Record<string, string> = SRK.startsWith("sb_") ? { apikey: SRK } : { apikey: SRK, Authorization: "Bearer " + SRK };
-const KEY = Deno.env.get("ANTHROPIC_API_KEY") || "";
-const MODEL = Deno.env.get("RELAY_AI_MODEL") || "claude-sonnet-5-5";
+const CLAUDE = Deno.env.get("ANTHROPIC_API_KEY") || "", GEMINI = Deno.env.get("GEMINI_API_KEY") || "";
+const KEY = CLAUDE || GEMINI;
+const MODEL = Deno.env.get("RELAY_AI_MODEL") || (CLAUDE ? "claude-sonnet-5-5" : "gemini-3.8-flash");
+async function ask(prompt: string): Promise<string> {
+  const r = CLAUDE
+    ? await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": CLAUDE, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+        body: JSON.stringify({ model: MODEL, max_tokens: 8000, messages: [{ role: "user", content: prompt }] }) })
+    : await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, { method: "POST", headers: { "x-goog-api-key": GEMINI, "content-type": "application/json" },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json" } }) });
+  const j = await r.json();
+  if (!r.ok) throw new Error("model_failed " + (j?.error?.message || r.status));
+  return CLAUDE ? (j.content || []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("")
+    : (j.candidates?.[0]?.content?.parts || []).filter((c: any) => !c.thought).map((c: any) => c.text || "").join("");
+}
 const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "content-type, apikey, authorization", "Access-Control-Allow-Methods": "POST, OPTIONS" };
 const reply = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { ...cors, "Content-Type": "application/json" } });
 const db = (path: string, init: RequestInit = {}) => fetch(URL_ + "/rest/v1/" + path, { ...init, headers: { ...AUTH, "Content-Type": "application/json", Prefer: "return=representation", ...(init.headers || {}) } }).then(async r => { if (!r.ok) throw new Error(path + " " + r.status + " " + await r.text()); return r.json(); });
@@ -101,29 +113,28 @@ async function sha256(t: string) { const h = await crypto.subtle.digest("SHA-256
 
 // 誰都可以「提醒」8號(玩家交出一棒後網頁會自動呼叫):只有在 AI 那棒的上一棒畫完、AI 那棒還沒畫時才會真的畫。
 // 一般玩家呼叫一律立刻回 {ok:true},不透露哪一棒是 AI;主辦方帶密語呼叫則會等畫完並回報結果。
-async function draw(scroll: number) {
-  const sec = await db(`relay_secret?select=ai_slot&scroll=eq.${scroll}`);
+async function draw(scroll: number, now_: boolean) {
+  const sec = await db(`relay_secret?select=ai_slot,pending_px&scroll=eq.${scroll}`);
   const k = sec[0]?.ai_slot;
   if (!k) return { error: "no_ai_slot", status: 400 };
   const sl = await db(`relay_slots?select=n,px&scroll=eq.${scroll}&n=in.(${k - 1},${k})`);
   const prev = sl.find((x: any) => x.n === k - 1), me = sl.find((x: any) => x.n === k);
   if (!prev?.px) return { error: "prev_not_done", status: 400 };
   if (me?.px) return { error: "already_done", status: 400 };
+  if (sec[0].pending_px && !now_) return { error: "already_drawn", status: 400 };
   // 上鎖,避免同時畫兩次;失敗的話5分鐘後可再試
   const until = new Date(Date.now() - 5 * 60e3).toISOString();
   const lock = await db(`relay_secret?scroll=eq.${scroll}&or=(locked_at.is.null,locked_at.lt.${until})`, { method: "PATCH", body: JSON.stringify({ locked_at: new Date().toISOString() }) });
   if (!lock.length) return { error: "already_drawing", status: 409 };
   const tail: string[] = []; for (let y = 0; y < 64; y++) tail.push(prev.px.slice(y * 48 + 42, y * 48 + 48));
-  const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model: MODEL, max_tokens: 8000, messages: [{ role: "user", content: S.prompt(tail) }] }) });
-  const j = await r.json();
-  if (!r.ok) return { error: "model_failed", detail: j?.error?.message || r.status, status: 502 };
-  const text = (j.content || []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("");
+  const text = await ask(S.prompt(tail));
   const m = text.match(/\{[\s\S]*\}/);
   const strokes = S.clean(m ? JSON.parse(m[0]).strokes : []);
   if (strokes.length < 5) return { error: "too_few_strokes", status: 502 };
   const px = S.render(strokes), now = new Date().toISOString();
-  await db(`relay_secret?scroll=eq.${scroll}`, { method: "PATCH", body: JSON.stringify({ ops: strokes, model: MODEL }) });
+  await db(`relay_secret?scroll=eq.${scroll}`, { method: "PATCH", body: JSON.stringify({ ops: strokes, model: MODEL, pending_px: px }) });
+  // 玩家觸發的:只收起來,幾點放上去由資料庫決定;主辦方按「現在畫」才直接放上去
+  if (!now_) return { ok: true, strokes: strokes.length, status: 200 };
   const up = await db(`relay_slots?scroll=eq.${scroll}&n=eq.${k}&px=is.null`, { method: "PATCH", body: JSON.stringify({ px, done_at: now, last_at: now }) });
   if (!up.length) return { error: "already_done", status: 409 };
   // 8棒都畫完就記下完成時間(24小時後自動揭曉)
@@ -141,12 +152,12 @@ Deno.serve(async req => {
     const host = token ? (await db("relay_host?select=token_hash&token_hash=eq." + await sha256(token))).length > 0 : false;
     if (!KEY) return host ? reply({ error: "no_api_key" }, 500) : reply({ ok: true });
     if (!host) {
-      const job = draw(sc).catch(() => null);
+      const job = draw(sc, false).catch(e => console.error(String(e).slice(0, 300)));
       const rt = (globalThis as any).EdgeRuntime;
       if (rt?.waitUntil) rt.waitUntil(job); else await job;
       return reply({ ok: true });
     }
-    const { status, ...out } = await draw(sc);
+    const { status, ...out } = await draw(sc, true);
     return reply(out, status);
   } catch (e) { return reply({ error: "failed", detail: String(e).slice(0, 300) }, 500); }
 });

@@ -293,7 +293,7 @@ function doc(p){const[c,id]=p.split('/'),n=+String(id).slice(1);return{
   const sc=S.scroll;
   if(c==='slots'){if(d.claimedBy==='ORG')await rpc(d.px?'relay_upload':'relay_reserve',d.px?{p_token:tok(),p_scroll:sc,p_px:d.px}:{p_token:tok(),p_scroll:sc,p_n:n});
    else if(d.px){const k=CS();await rpc('relay_submit',{p_device:dev,p_scroll:k,p_n:n,p_px:d.px});nudge(k);SC=k;try{sessionStorage.setItem('rscroll',k)}catch(e){}}
-   else await rpc('relay_claim',{p_device:dev,p_scroll:sc,p_n:n,p_token:tok()})}
+   else if(await rpc('relay_claim',{p_device:dev,p_scroll:sc,p_n:n,p_token:tok()}).catch(async e=>{if(e.message==='taken')return false;throw e})===false){await fresh();throw new Error('taken')}}
   else if(c==='votes')await rpc('relay_vote',{p_device:dev,p_scroll:sc,p_r:d.r,p_g:d.g,p_c:d.c,p_pre:d.pre});
   else if(c==='notes'){const it=d.items[d.items.length-1];await rpc('relay_note',{p_device:dev,p_scroll:sc,p_t:it.t})}
   else if(c==='meta')await rpc('relay_reveal',{p_token:tok(),p_scroll:sc});
@@ -600,7 +600,7 @@ async function claim(){
   const s=await ref.get(),d=s.exists?s.data():null;
   if(d&&d.claimedBy&&!stale(d)){msg(translate("relay.someone_just_took_this_leg"));return}
   const at=Date.now();await ref.set({n,claimedBy:uid,claimedAt:at,lastAt:at,px:''});begin(n,at);rD();
- }catch(e){msg(translate("relay.could_not_take_the_leg_try_again"))}
+ }catch(e){msg(translate(e&&e.message==='taken'?"relay.someone_just_took_this_leg":"relay.could_not_take_the_leg_try_again"));rD()}
 }
 let choices=[],choiceLoading=false,choiceAt=0;
  async function loadChoices(){const st=RS();if(!st||choiceLoading||Date.now()-choiceAt<15000)return;choiceLoading=true;choiceAt=Date.now();
@@ -695,8 +695,8 @@ function endDemo(){demo=false;ghost=null;cur=new Uint8Array(W*H);show('D')}
 
 /* organizer */
 const two=(b,label,fn)=>{let t=0;const o=b.textContent;b.onclick=()=>{if(!t){t=setTimeout(()=>{t=0;b.textContent=o},4000);b.textContent=label;return}clearTimeout(t);t=0;b.textContent=o;fn()}};
-for(let n=2;n<=7;n++){const o=E('option','',translate("relay.leg", {valueA: (n)}));o.value=n;$('#oSel').append(o)}
-$('#oSel').value=2+Math.floor(Math.random()*6);
+for(let n=2;n<=8;n++){const o=E('option','',translate("relay.leg", {valueA: (n)}));o.value=n;$('#oSel').append(o)}
+$('#oSel').value=2+Math.floor(Math.random()*7);
 $('#oRes').onclick=async()=>{const n=+$('#oSel').value;if(S(n)){msg(translate("relay.someone_already_took_this_leg_pick_another"));return}try{await db.doc('slots/s'+n).set({n,claimedBy:'ORG',claimedAt:Date.now(),px:''});await db.doc('secret/ai').set({n})}catch(e){msg(translate("relay.reserve_failed_try_again"))}};
 function despeckle(a){
  const o=a.slice();let k=0;
