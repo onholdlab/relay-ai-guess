@@ -95,11 +95,14 @@ const AUTH: Record<string, string> = SRK.startsWith("sb_") ? { apikey: SRK } : {
 const CLAUDE = Deno.env.get("ANTHROPIC_API_KEY") || "", GEMINI = Deno.env.get("GEMINI_API_KEY") || "";
 const KEY = CLAUDE || GEMINI;
 const MODEL = Deno.env.get("RELAY_AI_MODEL") || (CLAUDE ? "claude-sonnet-5-5" : "gemini-3.8-flash");
+// 最多等 2 分鐘:要比下面 5 分鐘的鎖短,免得鎖過期後兩次呼叫同時在跑
+const WAIT = 120e3;
 async function ask(prompt: string): Promise<string> {
+  const signal = AbortSignal.timeout(WAIT);
   const r = CLAUDE
-    ? await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": CLAUDE, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    ? await fetch("https://api.anthropic.com/v1/messages", { method: "POST", signal, headers: { "x-api-key": CLAUDE, "anthropic-version": "2023-06-01", "content-type": "application/json" },
         body: JSON.stringify({ model: MODEL, max_tokens: 8000, messages: [{ role: "user", content: prompt }] }) })
-    : await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, { method: "POST", headers: { "x-goog-api-key": GEMINI, "content-type": "application/json" },
+    : await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, { method: "POST", signal, headers: { "x-goog-api-key": GEMINI, "content-type": "application/json" },
         body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json" } }) });
   const j = await r.json();
   if (!r.ok) throw new Error("model_failed " + (j?.error?.message || r.status));
@@ -117,26 +120,42 @@ async function draw(scroll: number, now_: boolean) {
   const sec = await db(`relay_secret?select=ai_slot,pending_px&scroll=eq.${scroll}`);
   const k = sec[0]?.ai_slot;
   if (!k) return { error: "no_ai_slot", status: 400 };
-  const sl = await db(`relay_slots?select=n,px&scroll=eq.${scroll}&n=in.(${k - 1},${k})`);
+  const sl = await db(`relay_slots?select=n,px,claimed_at&scroll=eq.${scroll}&n=in.(${k - 1},${k})`);
   const prev = sl.find((x: any) => x.n === k - 1), me = sl.find((x: any) => x.n === k);
   if (!prev?.px) return { error: "prev_not_done", status: 400 };
   if (me?.px) return { error: "already_done", status: 400 };
   if (sec[0].pending_px && !now_) return { error: "already_drawn", status: 400 };
-  // 上鎖,避免同時畫兩次;失敗的話5分鐘後可再試
-  const until = new Date(Date.now() - 5 * 60e3).toISOString();
-  const lock = await db(`relay_secret?scroll=eq.${scroll}&or=(locked_at.is.null,locked_at.lt.${until})`, { method: "PATCH", body: JSON.stringify({ locked_at: new Date().toISOString() }) });
-  if (!lock.length) return { error: "already_drawing", status: 409 };
+  // 上鎖,避免同時畫兩次;失敗的話5分鐘後可再試。分兩次更新(沒鎖過、鎖過期),不用 or=:舊版 PostgREST 的更新不能用
+  const lock = new Date().toISOString(), until = new Date(Date.now() - 5 * 60e3).toISOString();
+  const grab = (cond: string) => db(`relay_secret?scroll=eq.${scroll}&locked_at=${cond}`, { method: "PATCH", body: JSON.stringify({ locked_at: lock }) });
+  const got = [...await grab("is.null")]; if (!got.length) got.push(...await grab("lt." + until));
+  if (!got.length) return { error: "already_drawing", status: 409 };
+  // 等模型的時候,主辦方可能放了圖、清空全部,或鎖過期被別次拿走。寫入時都要對得上這兩個條件,對不上就丟掉:
+  // mine=還是這次上的鎖(清空全部會換成沒鎖的新資料);open=還是同一輪的那一棒(領棒時間沒變),而且還空著
+  const mine = `relay_secret?scroll=eq.${scroll}&locked_at=eq.${lock}`;
+  const open = `relay_slots?scroll=eq.${scroll}&n=eq.${k}&px=is.null&claimed_at=${me?.claimed_at ? "eq." + encodeURIComponent(me.claimed_at) : "is.null"}`;
+  const late = { error: "already_done", status: 409 };
   const tail: string[] = []; for (let y = 0; y < 64; y++) tail.push(prev.px.slice(y * 48 + 42, y * 48 + 48));
   const text = await ask(S.prompt(tail));
   const m = text.match(/\{[\s\S]*\}/);
   const strokes = S.clean(m ? JSON.parse(m[0]).strokes : []);
   if (strokes.length < 5) return { error: "too_few_strokes", status: 502 };
   const px = S.render(strokes), now = new Date().toISOString();
-  await db(`relay_secret?scroll=eq.${scroll}`, { method: "PATCH", body: JSON.stringify({ ops: strokes, model: MODEL, pending_px: px }) });
-  // 玩家觸發的:只收起來,幾點放上去由資料庫決定;主辦方按「現在畫」才直接放上去
-  if (!now_) return { ok: true, strokes: strokes.length, status: 200 };
-  const up = await db(`relay_slots?scroll=eq.${scroll}&n=eq.${k}&px=is.null`, { method: "PATCH", body: JSON.stringify({ px, done_at: now, last_at: now }) });
-  if (!up.length) return { error: "already_done", status: 409 };
+  if (!(await db(mine + "&select=scroll")).length || !(await db(open + "&select=n")).length) return late;
+  const save = (cond: string, b: unknown) => db(mine + cond, { method: "PATCH", body: JSON.stringify(b) });
+  const art = { ops: strokes, model: MODEL, pending_px: px };
+  if (!now_) {
+    // 玩家觸發的:只收起來,幾點放上去由資料庫決定。主辦方貼筆畫會把 model 改成 chat,所以 model 變了就不寫
+    const was = got[0].model;
+    if (!(await save("&model=" + (was ? "eq." + encodeURIComponent(was) : "is.null"), art)).length) return late;
+    // 剛好在這一刻主辦方傳了圖片:那張圖沒有筆畫紀錄,把剛存的收回,重播才不會是另一張
+    const [put] = (await db(`relay_slots?select=n,px&scroll=eq.${scroll}&n=eq.${k}`)).filter((x: any) => x.n === k);
+    if (put?.px && put.px !== px) { await save("&model=eq." + encodeURIComponent(MODEL), { ops: null, pending_px: null }); return late; }
+    return { ok: true, strokes: strokes.length, status: 200 };
+  }
+  // 主辦方按「現在畫」:先搶到那一棒,再記筆畫;搶不到就什麼都不動
+  if (!(await db(open, { method: "PATCH", body: JSON.stringify({ px, done_at: now, last_at: now }) })).length) return late;
+  await save("", art);
   // 8棒都畫完就記下完成時間(24小時後自動揭曉)
   const cnt = await db(`relay_slots?select=n&scroll=eq.${scroll}&px=not.is.null`);
   if (cnt.length === 8) await db(`relay_scrolls?id=eq.${scroll}&done_at=is.null`, { method: "PATCH", body: JSON.stringify({ done_at: now }) });

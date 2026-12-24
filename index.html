@@ -278,11 +278,12 @@ function fire(){if(!S)return;
  L.meta.forEach(f=>f({exists:true,data:()=>meta}));L.secret.forEach(f=>f({exists:!!ai,data:()=>({n:ai})}));
 }
 const CS=()=>(S&&S.my&&S.my.scroll)||(S&&S.scroll);
-const nudge=sc=>{fetch(URL+'/functions/v1/relay-ai-draw',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify({scroll:sc})}).catch(()=>{})};
+const nudge=sc=>{nudged[sc]=Date.now();fetch(URL+'/functions/v1/relay-ai-draw',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify({scroll:sc})}).catch(()=>{})};
+// 每一卷沒畫完的都一樣,每6分鐘再提醒一次(8號上次沒畫成的話,鎖5分鐘後過期);不挑哪一棒,從請求看不出誰是AI
+const remind=()=>(S&&S.scrolls||[]).forEach(x=>{if(!x.finished&&x.done>0&&!(Date.now()-nudged[x.id]<36e4))nudge(x.id)});
 let requestSeq=0;
- async function poll(){const seq=++requestSeq;try{const r=await rpc('relay_state',{p_device:dev,p_token:tok(),p_scroll:SC,p_v:ver});if(seq!==requestSeq||!r||r.same)return;S=r;ver=r.v;
+ async function poll(){const seq=++requestSeq;try{const r=await rpc('relay_state',{p_device:dev,p_token:tok(),p_scroll:SC,p_v:ver});if(seq!==requestSeq||!r)return;if(r.same){remind();return}S=r;ver=r.v;remind();
  const latest=(S.scrolls||[]).filter(x=>!x.finished).at(-1)||(S.scrolls||[]).at(-1);if(!window.__relayDrawView&&latest&&S.scroll!==latest.id){SC=latest.id;ver=null;return poll()}
- const cur=(S.scrolls||[]).find(x=>x.id===S.scroll);if(cur&&!cur.finished&&cur.done>0&&!nudged[S.scroll]){nudged[S.scroll]=1;nudge(S.scroll)}
  fire()}catch(e){}}
 const fresh=()=>{ver=null;return poll()};
 first=poll();setInterval(()=>{if(!document.hidden)poll()},5000);
@@ -292,20 +293,22 @@ function doc(p){const[c,id]=p.split('/'),n=+String(id).slice(1);return{
  set:async d=>{
   const sc=S.scroll;
   if(c==='slots'){if(d.claimedBy==='ORG')await rpc(d.px?'relay_upload':'relay_reserve',d.px?{p_token:tok(),p_scroll:sc,p_px:d.px}:{p_token:tok(),p_scroll:sc,p_n:n});
-   else if(d.px){const k=CS();await rpc('relay_submit',{p_device:dev,p_scroll:k,p_n:n,p_px:d.px});nudge(k);SC=k;try{sessionStorage.setItem('rscroll',k)}catch(e){}}
+   else if(d.px){const k=d.scroll||CS();try{await rpc('relay_submit',{p_device:dev,p_scroll:k,p_n:n,p_px:d.px})}catch(e){if(!await handed(k,n).catch(()=>false))throw e}nudge(k);SC=k;try{sessionStorage.setItem('rscroll',k)}catch(e){}}
    else if(await rpc('relay_claim',{p_device:dev,p_scroll:sc,p_n:n,p_token:tok()}).catch(async e=>{if(e.message==='taken')return false;throw e})===false){await fresh();throw new Error('taken')}}
   else if(c==='votes')await rpc('relay_vote',{p_device:dev,p_scroll:sc,p_r:d.r,p_g:d.g,p_c:d.c,p_pre:d.pre});
   else if(c==='notes'){const it=d.items[d.items.length-1];await rpc('relay_note',{p_device:dev,p_scroll:sc,p_t:it.t})}
   else if(c==='meta')await rpc('relay_reveal',{p_token:tok(),p_scroll:sc});
   await fresh()},
- update:async d=>{if(c==='slots')return rpc('relay_beat',{p_device:dev,p_scroll:CS(),p_n:n});if(c==='votes'){await rpc('relay_post',{p_device:dev,p_scroll:S.scroll,p_rr:d.rr,p_post:d.post});await fresh()}},
+ update:async d=>{if(c==='slots')return rpc('relay_beat',{p_device:dev,p_scroll:d.scroll||CS(),p_n:n});if(c==='votes'){await rpc('relay_post',{p_device:dev,p_scroll:S.scroll,p_rr:d.rr,p_post:d.post});await fresh()}},
  delete:async()=>{if(c==='slots')await rpc('relay_release',{p_token:tok(),p_scroll:S.scroll,p_n:n});else if(c==='meta'){await rpc('relay_reset',{p_token:tok()});SC=null}else return;await fresh()},
  onSnapshot:f=>{(c==='meta'?L.meta:L.secret).push(f);fire()}
 }}
 const db={doc,collection:c=>({onSnapshot:f=>{L[c].push(f);fire()}})};
 window.__aiStrokes=async(px,ops)=>{await rpc('relay_upload_strokes',{p_token:tok(),p_scroll:S.scroll,p_px:px,p_ops:ops});await fresh()};
 window.__aiDraw=async()=>{const r=await fetch(URL+'/functions/v1/relay-ai-draw',{method:'POST',headers:{apikey:KEY,'Content-Type':'application/json'},body:JSON.stringify({token:tok(),scroll:S.scroll})});const j=await r.json().catch(()=>({}));await fresh();if(!r.ok)throw new Error(j.error||('http_'+r.status));return j};
-window.__rs={get:()=>S,set:id=>{SC=id;return fresh()},history:id=>rpc('relay_state',{p_device:dev,p_token:tok(),p_scroll:id}),vote:(id,d)=>rpc('relay_vote',{p_device:dev,p_scroll:id,p_r:d.r,p_g:d.g,p_c:d.c,p_pre:d.pre}),open:async()=>{const id=await rpc('relay_open',{p_device:dev});SC=id;await fresh();return id}};
+// 回應沒收到不代表沒存進去:直接查那一卷那一棒是不是我的、而且已經有畫
+const handed=async(k,n)=>{const d=await window.__rs.history(k),x=d.scroll===k&&d.slots.find(y=>y.n===n);return!!(x&&x.mine&&x.px)};
+window.__rs={handed,nudge,get:()=>S,set:id=>{SC=id;return fresh()},history:id=>rpc('relay_state',{p_device:dev,p_token:tok(),p_scroll:id}),vote:(id,d)=>rpc('relay_vote',{p_device:dev,p_scroll:id,p_r:d.r,p_g:d.g,p_c:d.c,p_pre:d.pre}),open:async()=>{const id=await rpc('relay_open',{p_device:dev});SC=id;await fresh();return id}};
 window.claude={use:async k=>k==='db'?db:k==='user'?{id:async()=>dev,isOwner:async()=>{await first;return!!(S&&S.host)},can:async()=>true}:null};
 })();
 </script>
@@ -336,7 +339,10 @@ let db,uid,owner=false,canW=null,slots={},votes={},notes={},meta={},ai=null,upPx
 let demo=false,tab='G',sel=1,myR={},myG=null,myC=2,myPre=null,myRR=0,myPost=0,cur=new Uint8Array(W*H),ghost=null,hist=[],col=4,tool='pen',mine=0,mineAt=0,sent=false,down=false,last=null,lastBeat=0,redo=[],size=1,zoom=1,solid=false,grid=false,base=null,start=null,lastPt=null,pan=null,space=false,prev='pen';
 const msg=t=>$('#msg').textContent=t||'';
 const RS=()=>window.__rs&&window.__rs.get();
-const dk=n=>'rl'+(RS()&&RS().my?RS().my.scroll+'_':'')+n+uid;
+let mineSc=null;
+const dk=(n,sc)=>'rl'+(sc?sc+'_':'')+n+uid,undraft=(n,sc)=>{try{localStorage.removeItem(dk(n,sc))}catch(e){}};
+// 這台裝置還沒交的那一棒,可能在別卷;剛交出時手上的舊資料還沒更新,不算
+const owed=()=>sent?0:mine||(RS()&&RS().my||{n:0}).n;
 let curScroll=null;
 const S=n=>slots['s'+n]||null,done=n=>!!(S(n)&&S(n).px),busy=n=>!!(S(n)&&S(n).claimedBy&&!S(n).px);
 const stale=d=>!d.px&&d.claimedBy!=='ORG'&&Date.now()-(d.lastAt||d.claimedAt)>IDLE;
@@ -379,7 +385,7 @@ function rG(){
   const lab=seen()&&K===n?translate("relay.no_8")+(g===n?translate("relay.your_pick"):''):g===n?translate("relay.your_pick.label", {valueA: (n)}):'';
   if(lab){const m=E('div','mk'+(seen()&&K===n?' ai':''),lab);m.style.left=(n-1)*12.5+'%';mk.append(m)}
  }
- const go=$('#goB');if(go)go.textContent=mine&&!sent?translate("relay.keep_drawing_leg", {valueA: (mine)}):translate("relay.take_a_leg");
+ const go=$('#goB');if(go)go.textContent=owed()?translate("relay.keep_drawing_leg", {valueA: (owed())}):translate("relay.take_a_leg");
  rP();rF();rTalk();
 }
 
@@ -518,8 +524,8 @@ function line(a,b,c,d,f){let dx=Math.abs(c-a),dy=-Math.abs(d-b),sx=a<c?1:-1,sy=b
 function fill(x,y){const t=cur[y*W+x];if(t===col)return;const st=[[x,y]];while(st.length){const[a,b]=st.pop();if(a<0||b<0||a>=W||b>=H||cur[b*W+a]!==t)continue;cur[b*W+a]=col;st.push([a+1,b],[a-1,b],[a,b+1],[a,b-1])}}
 const live=()=>(mine&&!sent)||demo;
 const push=()=>{hist.push(cur.slice());if(hist.length>40)hist.shift();redo=[]};
-const draft=()=>{if(demo)return;try{localStorage.setItem(dk(mine),Array.from(cur,v=>v.toString(16)).join(''))}catch(e){}beat()};
-function beat(){if(demo||!live()||Date.now()-lastBeat<BEAT)return;lastBeat=Date.now();db.doc('slots/s'+mine).update({lastAt:lastBeat}).catch(()=>{})}
+const draft=()=>{if(demo)return;try{localStorage.setItem(dk(mine,mineSc),Array.from(cur,v=>v.toString(16)).join(''))}catch(e){}beat()};
+function beat(){if(demo||!live()||Date.now()-lastBeat<BEAT)return;lastBeat=Date.now();db.doc('slots/s'+mine).update({scroll:mineSc,lastAt:lastBeat}).catch(()=>{})}
 const vp=$('#vp'),ptr=new Map(),hov=$('#hov');let gest=null,penSeen=false;
 function zoomAt(z,x,y){z=Math.max(1,Math.min(6,z));const c=$('#cvw'),r=vp.getBoundingClientRect(),fx=(vp.scrollLeft+x-r.left)/c.offsetWidth,fy=(vp.scrollTop+y-r.top)/c.offsetHeight;zoom=z;c.style.width=z*100+'%';vp.scrollLeft=fx*c.offsetWidth-(x-r.left);vp.scrollTop=fy*c.offsetHeight-(y-r.top);rT()}
 function hv(e){const p=e.pointerType==='mouse'&&cell(e,1);if(!p||tool==='hand'||space){hov.hidden=true;return}const b=tool==='pen'||tool==='erase',s=b?size:1,a=b?(size-1)>>1:0;hov.hidden=false;hov.style.cssText='left:'+(p.x-a+G)/(G+W)*100+'%;top:'+(p.y-a)/H*100+'%;width:'+s/(G+W)*100+'%;height:'+s/H*100+'%'}
@@ -574,32 +580,42 @@ addEventListener('keydown',e=>{
  else if(k==='-')zm(-1);
 });
 addEventListener('keyup',e=>{if(e.key===' ')space=false});
-function begin(n,at){
- demo=false;mine=n;mineAt=at;sent=false;hist=[];redo=[];lastPt=null;lastBeat=0;zoom=1;$('#cvw').style.width='100%';ghost=null;cur=new Uint8Array(W*H);
+function begin(n,at,sc){
+ demo=false;mine=n;mineSc=sc;mineAt=at;sent=false;hist=[];redo=[];lastPt=null;lastBeat=0;zoom=1;$('#cvw').style.width='100%';ghost=null;cur=new Uint8Array(W*H);
  const p=n>1&&S(n-1)&&S(n-1).px;
  if(p){ghost=new Uint8Array(G*H);for(let y=0;y<H;y++)for(let x=0;x<G;x++)ghost[y*G+x]=parseInt(p[y*W+W-G+x],16)||0}
- try{const s=localStorage.getItem(dk(n));if(s&&s.length===W*H)cur=Uint8Array.from(s,c=>parseInt(c,16))}catch(e){}
+ try{const s=localStorage.getItem(dk(n,sc));if(s&&s.length===W*H)cur=Uint8Array.from(s,c=>parseInt(c,16))}catch(e){}
  paint();rT();beat();
 }
 async function send(){
  if(demo){endDemo();return}
  if(!live())return;sent=true;
- const px=Array.from(cur,v=>v.toString(16)).join(''),n=mine,t=Date.now();
+ const px=Array.from(cur,v=>v.toString(16)).join(''),n=mine,sc=mineSc,t=Date.now();
  try{
-  await db.doc('slots/s'+n).set({n,claimedBy:uid,claimedAt:mineAt,lastAt:t,px,doneAt:t});
-  try{localStorage.removeItem(dk(n))}catch(e){}
-  mine=0;sel=n;msg(translate("relay.leg_submitted", {valueA: (n)}));show('G');
- }catch(e){sent=false;msg(translate("relay.submit_failed_tap_submit_this_leg_again"))}
+  await db.doc('slots/s'+n).set({n,scroll:sc,claimedBy:uid,claimedAt:mineAt,lastAt:t,px,doneAt:t});
+  handedIn(n,sc);
+ }catch(e){sent=false;msg(translate("relay.submit_failed_tap_submit_this_leg_again"));sync()}
+}
+// 先切畫面再寫訊息:show('G') 會清掉訊息
+function handedIn(n,sc){undraft(n,sc);sent=true;mine=0;if(tab==='D'){sel=n;show('G')}else rG();msg(translate("relay.leg_submitted", {valueA: (n)}))}
+// 伺服器說我手上沒有棒了:可能是交出去了但沒收到回應,查清楚才說讓給別人;查不到就過5秒再查,草稿先留著
+let asking=false;
+async function gone(){
+ if(asking)return;asking=true;const n=mine,sc=mineSc;let ok=false;
+ try{ok=!!window.__rs&&await window.__rs.handed(sc,n)}catch(e){setTimeout(()=>{asking=false;sync()},5e3);return}
+ asking=false;if(sent||mine!==n||mineSc!==sc)return;
+ if(ok){window.__rs.nudge(sc);handedIn(n,sc);return}
+ mine=0;msg(translate("relay.you_didn_t_draw_for_24_hours_so_the_leg_went_to"));rG();rD();rO();
 }
 $('#send').onclick=()=>send();
 async function claim(){
- const n=nxt();if(!n)return;const ref=db.doc('slots/s'+n);msg('');
+ const n=nxt(),sc=RS()?RS().scroll:null;if(!n)return;const ref=db.doc('slots/s'+n);msg('');
  try{
   const r=await ref.acquire({holder:uid,ttlMs:5000});
   if(!r.acquired){msg(translate("relay.someone_is_taking_it_right_now_try_again_in_a_few_seconds"));return}
   const s=await ref.get(),d=s.exists?s.data():null;
   if(d&&d.claimedBy&&!stale(d)){msg(translate("relay.someone_just_took_this_leg"));return}
-  const at=Date.now();await ref.set({n,claimedBy:uid,claimedAt:at,lastAt:at,px:''});begin(n,at);rD();
+  const at=Date.now();await ref.set({n,claimedBy:uid,claimedAt:at,lastAt:at,px:''});begin(n,at,sc);rD();
  }catch(e){msg(translate(e&&e.message==='taken'?"relay.someone_just_took_this_leg":"relay.could_not_take_the_leg_try_again"));rD()}
 }
 let choices=[],choiceLoading=false,choiceAt=0;
@@ -631,6 +647,7 @@ let choices=[],choiceLoading=false,choiceAt=0;
  if(canW===false){body.hidden=true;h.append(E('p',0,translate("relay.you_have_view_only_access_ask_the_host_to_make_you_a")));return}
  if(live()){body.hidden=false;h.append(E('b','tm',translate("relay.leg", {valueA: (mine)})));[[translate("relay.scroll.label"),()=>show('G')],[translate("relay.undo"),()=>undo()],[translate("relay.redo"),()=>redoF()],[translate("relay.submit.label"),()=>send()]].forEach(([n,f],i)=>{const b=E('button','hb'+(i===3?' on':''),n);b.onclick=f;h.append(b)});return}
  body.hidden=true;
+ if(owed()){h.append(E('p',0,translate("relay.loading")));return}
  const st=RS();if(st)loadChoices();renderChoices(st);
  if(st&&!owner){
   if(!choices.some(x=>x.n)&&!st.drawScroll){
@@ -683,7 +700,7 @@ function buildHero(){
  const step=()=>{paintTo(c,g,Strokes.render(ops,i));if(i===0){i=1;setTimeout(()=>blink(2,step),400);return}const end=i>=ops.length;i=end?0:i+1;setTimeout(step,end?2600:380)};step();
 }
 function startDemo(){
- if(mine&&!sent){show('D');return}
+ if(owed()){show('D');return}
  demo=true;hist=[];redo=[];lastPt=null;zoom=1;$('#cvw').style.width='100%';cur=new Uint8Array(W*H);
  let last=0;for(let n=T;n>=1;n--)if(done(n)){last=n;break}
  const source=last&&S(last)&&S(last).px?S(last).px:Strokes.render(DEMO_PREV);
@@ -737,19 +754,20 @@ function rO(){
 }
 
 /* shell */
-function show(t){tab=t||tab;if(tab==='G')msg('');window.__relayDrawView=tab==='D'||tab==='O';if(tab==='G'){const s=RS(),latest=s&&(s.scrolls||[]).filter(x=>!x.finished).at(-1);if(latest&&s.scroll!==latest.id)window.__rs.set(latest.id)}['G','D','O'].forEach(k=>{$('#v'+k).hidden=k!==tab;$('#t'+k).classList.toggle('on',k===tab)});rD();rG();rO()}
+function show(t){tab=t||tab;if(tab==='G')msg('');window.__relayDrawView=tab==='D'||tab==='O';if(tab==='G'){const s=RS(),latest=s&&(s.scrolls||[]).filter(x=>!x.finished).at(-1);if(latest&&s.scroll!==latest.id)window.__rs.set(latest.id)}if(tab==='D'&&!mine&&owed())window.__rs.set(RS().my.scroll);['G','D','O'].forEach(k=>{$('#v'+k).hidden=k!==tab;$('#t'+k).classList.toggle('on',k===tab)});rD();rG();rO()}
 ['G','D','O'].forEach(k=>$('#t'+k).onclick=()=>show(k));
 function sync(){
- const st=RS(),lost=()=>{mine=0;msg(translate("relay.you_didn_t_draw_for_24_hours_so_the_leg_went_to"))};
+ const st=RS();
  if(st){
   if(st.scroll!==curScroll){curScroll=st.scroll;myR={};myG=null;myC=2;myPre=null;myRR=0;myPost=0;gotV=false;sel=1}
   const my=st.my;
-  if(mine&&!sent&&!my)lost();
-  if(my&&!mine&&!sent){if(st.scroll!==my.scroll){if(tab==='D')window.__rs.set(my.scroll);return}begin(my.n,my.at)}
+  (st.slots||[]).forEach(x=>{if(x.mine&&x.px)undraft(x.n,st.scroll)});
+  if(mine&&!sent&&!my)gone();
+  if(my&&!mine&&!sent){if(st.scroll===my.scroll)begin(my.n,my.at,my.scroll);else if(tab==='D')window.__rs.set(my.scroll)}
  }else{
-  if(mine&&!sent){const d=S(mine);if(!d||d.claimedBy!==uid)lost()}
+  if(mine&&!sent){const d=S(mine);if(!d||d.claimedBy!==uid)gone()}
   const m=Object.values(slots).find(d=>d.claimedBy===uid&&!d.px);
-  if(m&&!mine&&!sent)begin(m.n,m.claimedAt);
+  if(m&&!mine&&!sent)begin(m.n,m.claimedAt,null);
  }
  rG();rD();rO();
 }
